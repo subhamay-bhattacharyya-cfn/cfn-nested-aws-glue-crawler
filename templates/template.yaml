@@ -1,59 +1,213 @@
 AWSTemplateFormatVersion: '2010-09-09'
 
-Description: 'Nested CloudFormation template to create an S3 bucket with versioning and public access blocking'
+Description: 'Nested CloudFormation template to create an AWS Glue crawler, its IAM role, and a Glue Data Catalog database that crawls an S3 location'
 
 Parameters:
   ProjectName:
     Type: String
-    Description: "Project name to use as a bucket prefix"
+    Default: "cfn-nested"
+    Description: "Project name to use as a crawler name prefix"
     MinLength: 1
     MaxLength: 20
     AllowedPattern: "^[a-z0-9-]+$"
     ConstraintDescription: "Project name must be lowercase letters, numbers, and hyphens only"
 
-  BucketBaseName:
+  CrawlerBaseName:
     Type: String
-    Default: cfn-bucket
-    Description: Base name for the S3 bucket (account ID, environment, and region will be appended)
+    Default: cfn-glue-crawler
+    Description: Base name for the Glue crawler (account ID, environment, and region will be appended)
 
-  environment:
+  Environment:
     Type: String
     Default: devl
-    Description: "Deployment environment for the S3 bucket"
+    AllowedValues: [devl, test, prod]
+    Description: "Deployment environment for the Glue crawler"
 
   CiSuffix:
     Type: String
     Default: ""
-    Description: "Optional CI prefix to append to the bucket name"
+    Description: "Optional CI suffix to append to the crawler name"
+
+  DatabaseName:
+    Type: String
+    Default: cfn_glue_crawler_db
+    AllowedPattern: "^[a-z0-9_]+$"
+    MinLength: 1
+    MaxLength: 255
+    ConstraintDescription: "Glue database name must be lowercase letters, numbers, and underscores only"
+    Description: "Name of the Glue Data Catalog database the crawler writes tables into. Outside CI builds (CiSuffix empty) the database must already exist"
+
+  TablePrefix:
+    Type: String
+    Default: ""
+    MaxLength: 128
+    Description: "Optional prefix added to every table the crawler creates"
+
+  S3TargetBucketName:
+    Type: String
+    MinLength: 3
+    MaxLength: 63
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]*[a-z0-9]$"
+    ConstraintDescription: "Must be a valid S3 bucket name"
+    Description: "Name of the existing S3 bucket the crawler will crawl"
+
+  S3TargetPrefix:
+    Type: String
+    Default: ""
+    Description: "Optional key prefix within the S3 bucket to crawl (leave empty to crawl the whole bucket)"
+
+  CrawlerSchedule:
+    Type: String
+    Default: ""
+    Description: "Optional cron schedule for the crawler, e.g. cron(0 12 * * ? *). Leave empty for on-demand runs only"
+
+  ExistingCrawlerRoleArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(arn:aws[a-zA-Z-]*:iam::[0-9]{12}:role/.+)?$"
+    ConstraintDescription: "Must be an IAM role ARN or empty"
+    Description: "ARN of an existing IAM role the crawler uses. Required when CiSuffix is empty, because the role is only created in CI builds"
+
+Rules:
+  RequireExistingCrawlerRoleOutsideCi:
+    RuleCondition: !Not [!Condition HasCiSuffix]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ExistingCrawlerRoleArn, ""]]
+        AssertDescription: "ExistingCrawlerRoleArn is required when CiSuffix is empty, because GlueCrawlerRole is only created in CI builds"
 
 Conditions:
   HasCiSuffix: !Not [!Equals [!Ref CiSuffix, ""]]
+  HasTablePrefix: !Not [!Equals [!Ref TablePrefix, ""]]
+  HasS3TargetPrefix: !Not [!Equals [!Ref S3TargetPrefix, ""]]
+  HasCrawlerSchedule: !Not [!Equals [!Ref CrawlerSchedule, ""]]
 
 Resources:
-  S3Bucket:
-    Type: AWS::S3::Bucket
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Condition: HasCiSuffix
+    Metadata:
+      com.aws.cloudformation:
+        Context:
+          why: "Holds the Data Catalog tables that the crawler discovers and writes from the S3 target location."
+          trust:
+            src: template
+            conf: high
+          must:
+            - "DatabaseName must use only lowercase letters, numbers, and underscores; Glue rejects hyphens."
     Properties:
-      BucketName: !If
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref DatabaseName
+        Description: !Sub "Glue Data Catalog database for ${ProjectName} (${Environment})"
+
+  GlueCrawlerRole:
+    Type: AWS::IAM::Role
+    Condition: HasCiSuffix
+    Metadata:
+      com.aws.cloudformation:
+        Context:
+          why: "Gives the Glue crawler a trusted identity to read the target S3 location and write table metadata to the Data Catalog and CloudWatch logs."
+          trust:
+            src: template
+            conf: high
+          must:
+            - "The role must keep the AWSGlueServiceRole managed policy; without it the crawler cannot write to the Data Catalog or logs."
+            - "The S3 read access must stay scoped to the target bucket and prefix in the same account."
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSGlueServiceRole'
+      Policies:
+        - PolicyName: S3CrawlerReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${S3TargetBucketName}'
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !If
+                  - HasS3TargetPrefix
+                  - !Sub 'arn:${AWS::Partition}:s3:::${S3TargetBucketName}/${S3TargetPrefix}*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${S3TargetBucketName}/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+
+  GlueCrawler:
+    Type: AWS::Glue::Crawler
+    Metadata:
+      com.aws.cloudformation:
+        Context:
+          why: "Discovers the schema of data in the S3 target location and registers it as tables in the Glue Data Catalog database."
+          trust:
+            src: template
+            conf: high
+          must:
+            - "The crawler Name must be unique within the account and region."
+            - "The Role must be assumable by glue.amazonaws.com, or the crawler cannot run."
+    Properties:
+      Name: !If
         - HasCiSuffix
-        - !Sub '${ProjectName}-${BucketBaseName}-${AWS::AccountId}-${environment}-${AWS::Region}-${CiSuffix}'
-        - !Sub '${ProjectName}-${BucketBaseName}-${AWS::AccountId}-${environment}-${AWS::Region}'
-      VersioningConfiguration:
-        Status: Enabled
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
+        - !Sub '${ProjectName}-${CrawlerBaseName}-${AWS::AccountId}-${Environment}-${AWS::Region}-${CiSuffix}'
+        - !Sub '${ProjectName}-${CrawlerBaseName}-${AWS::AccountId}-${Environment}-${AWS::Region}'
+      Description: !Sub "Crawls s3://${S3TargetBucketName} into Glue database ${DatabaseName}"
+      Role: !If
+        - HasCiSuffix
+        - !GetAtt GlueCrawlerRole.Arn
+        - !Ref ExistingCrawlerRoleArn
+      DatabaseName: !Ref DatabaseName
+      TablePrefix: !If [HasTablePrefix, !Ref TablePrefix, !Ref AWS::NoValue]
+      Targets:
+        S3Targets:
+          - Path: !If
+              - HasS3TargetPrefix
+              - !Sub 's3://${S3TargetBucketName}/${S3TargetPrefix}'
+              - !Sub 's3://${S3TargetBucketName}/'
+      Schedule: !If
+        - HasCrawlerSchedule
+        - ScheduleExpression: !Ref CrawlerSchedule
+        - !Ref AWS::NoValue
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_EVERYTHING
 
 Outputs:
-  S3BucketName:
-    Description: "Name of the S3 bucket"
-    Value: !Ref S3Bucket
+  CrawlerName:
+    Description: "Name of the Glue crawler"
+    Value: !Ref GlueCrawler
     Export:
-      Name: !Sub "${AWS::StackName}-BucketName"
+      Name: !Sub "${AWS::StackName}-CrawlerName"
 
-  S3BucketArn:
-    Description: "ARN of the S3 bucket"
-    Value: !GetAtt S3Bucket.Arn
+  CrawlerRoleArn:
+    Description: "ARN of the IAM role used by the Glue crawler"
+    Value: !If
+      - HasCiSuffix
+      - !GetAtt GlueCrawlerRole.Arn
+      - !Ref ExistingCrawlerRoleArn
     Export:
-      Name: !Sub "${AWS::StackName}-BucketArn"
+      Name: !Sub "${AWS::StackName}-CrawlerRoleArn"
+
+  DatabaseName:
+    Description: "Name of the Glue Data Catalog database"
+    Value: !If
+      - HasCiSuffix
+      - !Ref GlueDatabase
+      - !Ref DatabaseName
+    Export:
+      Name: !Sub "${AWS::StackName}-DatabaseName"
